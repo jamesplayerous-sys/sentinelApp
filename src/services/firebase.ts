@@ -9,6 +9,11 @@ import type {
 } from "../types.js";
 import type { Scene } from "./cdse.js";
 
+interface CaptureReference {
+  captureId: string;
+  capturedAt: string;
+}
+
 export class FirebaseStore {
   private readonly db;
 
@@ -116,18 +121,53 @@ export class FirebaseStore {
     const captures = await this.db
       .collection("satellite_coverage")
       .where("stationId", "==", stationId)
-      .orderBy("capturedAt", "desc")
       .get();
-    const stale = captures.docs.slice(retentionCount);
+    const ordered = captures.docs
+      .map((document) => ({
+        document,
+        captureId: document.id,
+        capturedAt: String(document.get("capturedAt")),
+      }))
+      .sort(compareCaptures);
+    const stale = ordered.slice(retentionCount);
     for (let offset = 0; offset < stale.length; offset += 400) {
       const batch = this.db.batch();
       const page = stale.slice(offset, offset + 400);
-      for (const document of page) {
-        batch.delete(document.ref);
+      for (const capture of page) {
+        batch.delete(capture.document.ref);
       }
       await batch.commit();
     }
   }
+
+  async retainedCaptureIds(
+    stationId: string,
+    additions: readonly CaptureReference[],
+    retentionCount: number,
+  ): Promise<Set<string>> {
+    const existing = await this.db
+      .collection("satellite_coverage")
+      .where("stationId", "==", stationId)
+      .get();
+    const captures = new Map<string, CaptureReference>();
+    for (const document of existing.docs) {
+      captures.set(document.id, {
+        captureId: document.id,
+        capturedAt: String(document.get("capturedAt")),
+      });
+    }
+    for (const addition of additions) captures.set(addition.captureId, addition);
+    return new Set(
+      [...captures.values()]
+        .sort(compareCaptures)
+        .slice(0, retentionCount)
+        .map((capture) => capture.captureId),
+    );
+  }
+}
+
+function compareCaptures(a: CaptureReference, b: CaptureReference): number {
+  return Date.parse(b.capturedAt) - Date.parse(a.capturedAt) || a.captureId.localeCompare(b.captureId);
 }
 
 export function statusForMetrics(

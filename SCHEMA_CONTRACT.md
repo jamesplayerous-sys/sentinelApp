@@ -59,8 +59,9 @@ export interface SatelliteLatest {
 - `satellite_coverage/{captureId}`: full `SatelliteCoverage` record.
 - `satellite_latest/{stationId}`: `SatelliteLatest` record.
 
-Image asset fields and preview URLs remain `null` until the separate `assets`
-branch is implemented.
+Successful capture records contain raw URLs to the `assets` branch. Failed
+captures have `null` image URLs. The repository must be public for clients to
+load these URLs without GitHub authentication.
 
 ```json
 {
@@ -80,9 +81,9 @@ branch is implemented.
     "confidence": 88.6
   },
   "assets": {
-    "rgbUrl": null,
-    "ndsiOverlayUrl": null,
-    "thumbnailUrl": null
+    "rgbUrl": "https://raw.githubusercontent.com/<owner>/<repo>/assets/satellite/san-isidro/<captureId>/rgb.png",
+    "ndsiOverlayUrl": "https://raw.githubusercontent.com/<owner>/<repo>/assets/satellite/san-isidro/<captureId>/ndsi.png",
+    "thumbnailUrl": "https://raw.githubusercontent.com/<owner>/<repo>/assets/satellite/san-isidro/<captureId>/thumb.jpg"
   },
   "status": "ready",
   "notes": []
@@ -95,3 +96,6 @@ metrics, null asset URLs, and the error message in `notes`; they also update
 failed coverage document to retry that scene. Retention deletes old coverage
 documents after keeping the newest 30 per station. `satellite_latest` history
 is a compact copy of the newest five successful or failed capture records.
+The image publisher applies the same per-station retention in the `assets`
+branch. It creates a commit and pushes only when new captures result in changed
+files.

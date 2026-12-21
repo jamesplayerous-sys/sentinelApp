@@ -2,8 +2,8 @@
 
 Independent TypeScript service that discovers recent Sentinel-2 L2A scenes in
 Copernicus Data Space Ecosystem (CDSE), calculates coverage metrics through the
-Sentinel Hub Statistical API, and publishes records to Firestore. Image asset
-URLs remain `null` until the separate `assets` branch is implemented.
+Sentinel Hub Statistical API, publishes RGB/NDSI imagery to the orphaned
+`assets` branch, and keeps only metadata, metrics, and URLs in Firestore.
 
 ## Stations and processing defaults
 
@@ -27,11 +27,29 @@ latest 14 days, uses 20 m aggregation resolution, and retains the most recent
 with `SEARCH_WINDOW_DAYS`, `RESOLUTION_METERS`, and `RETENTION_CAPTURES`.
 
 The service selects the newest eligible STAC item and narrows the Statistical
-API time range around its acquisition timestamp. Metrics report snow and cloud
+API time range around its acquisition timestamp. RGB is natural color with
+transparent no-data pixels. The NDSI overlay computes `(B03 - B11) / (B03 +
+B11)`, masks no-data and SCL cloud/shadow classes (3, 8, 9, 10), and shows pixels
+at or above the configured threshold. Statistical metrics report snow and cloud
 fractions over valid samples and estimate valid-pixel coverage against the bbox
 area. Confidence is `validPixelsPct * (1 - cloudCoveragePct / 100)`. Captures
 with less than 1% valid pixels are `no_data`; cloud coverage at least 50% is
 `cloudy`; otherwise the status is `ready`.
+
+## Asset publication
+
+The workflow uses `GITHUB_REPOSITORY` to construct image URLs. For local runs,
+set `ASSETS_REPOSITORY=owner/repo` in `.env`; it is also the fallback when the
+CI variable is unavailable. The publisher fetches or creates an orphaned
+`assets` branch, writes images to
+`satellite/{stationId}/{captureId}/{rgb.png,ndsi.png,thumb.jpg}`, applies the
+same per-station retention limit as Firestore, and pushes one commit for the
+run. If there are no new captures, it does not create a commit or push.
+
+The repository must be public for unauthenticated consumers to load these
+`raw.githubusercontent.com` URLs. The GitHub Actions job has `contents: write`
+permission; local publication requires an authenticated `origin` remote with
+branch-write permission.
 
 ## Secrets and local setup
 
@@ -67,8 +85,8 @@ field names, statuses, and a sample entry are maintained in
   `captureId` is a deterministic SHA-256 ID derived from station ID and STAC
   scene ID. Existing scenes are skipped per station.
 - `satellite_latest/{stationId}` stores the latest processed record and up to
-  five lightweight history entries. `previewUrl` and the image URLs in
-  `assets` are currently `null`, pending the `assets` branch.
+  five lightweight history entries. Image fields contain raw URLs to the
+  corresponding files in the `assets` branch.
 
 Deploy `firestore.indexes.json` with the Firebase CLI so the retention query can
 sort captures by station and acquisition time. The service-account identity
@@ -78,6 +96,7 @@ needs Firestore read/write permissions.
 
 - `src/config/stations.ts`: station bboxes, thresholds, and validated overrides.
 - `src/services/cdse.ts`: OAuth, STAC search, Process API, and Statistical API.
+- `src/services/assetsBranch.ts`: orphan-branch creation, image publication, and retention.
 - `src/services/firebase.ts`: Firestore idempotency/latest/retention.
 - `src/sync.ts`: scheduled synchronization orchestration.
 - `.github/workflows/satellite-sync.yml`: daily/manual GitHub Actions workflow.
