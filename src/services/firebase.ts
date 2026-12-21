@@ -1,7 +1,5 @@
-import { randomUUID } from "node:crypto";
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
-import { getStorage } from "firebase-admin/storage";
 import type { StationConfig } from "../config/stations.js";
 import type {
   CaptureStatus,
@@ -11,17 +9,10 @@ import type {
 } from "../types.js";
 import type { Scene } from "./cdse.js";
 
-export interface StoredAssets {
-  rgbUrl: string;
-  ndsiOverlayUrl: string;
-  thumbnailUrl: string;
-}
-
 export class FirebaseStore {
   private readonly db;
-  private readonly bucket;
 
-  constructor(serviceAccountJson: string, bucketName: string) {
+  constructor(serviceAccountJson: string) {
     const serviceAccount = JSON.parse(serviceAccountJson) as {
       project_id?: string;
       client_email?: string;
@@ -40,10 +31,8 @@ export class FirebaseStore {
       getApps()[0] ??
       initializeApp({
         credential: cert(credentials),
-        storageBucket: bucketName,
       });
     this.db = getFirestore(app);
-    this.bucket = getStorage(app).bucket(bucketName);
   }
 
   async hasScene(stationId: string, sceneId: string): Promise<boolean> {
@@ -52,20 +41,6 @@ export class FirebaseStore {
       .where("sceneId", "==", sceneId)
       .get();
     return existing.docs.some((document) => document.get("stationId") === stationId);
-  }
-
-  async storeAssets(
-    stationId: string,
-    captureId: string,
-    assets: { rgb: Buffer; ndsi: Buffer; thumbnail: Buffer },
-  ): Promise<StoredAssets> {
-    const basePath = `satellite/${stationId}/${captureId}`;
-    const [rgbUrl, ndsiOverlayUrl, thumbnailUrl] = await Promise.all([
-      this.upload(`${basePath}/rgb.png`, assets.rgb, "image/png"),
-      this.upload(`${basePath}/ndsi.png`, assets.ndsi, "image/png"),
-      this.upload(`${basePath}/thumb.jpg`, assets.thumbnail, "image/jpeg"),
-    ]);
-    return { rgbUrl, ndsiOverlayUrl, thumbnailUrl };
   }
 
   async recordCapture(captureId: string, coverage: SatelliteCoverage): Promise<void> {
@@ -95,7 +70,7 @@ export class FirebaseStore {
         ndsiThreshold: station.ndsiThreshold,
         confidence: 0,
       },
-      assets: { rgbUrl: "", ndsiOverlayUrl: "", thumbnailUrl: "" },
+      assets: { rgbUrl: null, ndsiOverlayUrl: null, thumbnailUrl: null },
       status: "error",
       notes: [error instanceof Error ? error.message : String(error)],
     };
@@ -148,28 +123,10 @@ export class FirebaseStore {
       const batch = this.db.batch();
       const page = stale.slice(offset, offset + 400);
       for (const document of page) {
-        const folder = this.bucket.getFiles({ prefix: `satellite/${stationId}/${document.id}/` });
-        const [files] = await folder;
-        await Promise.all(files.map((file) => file.delete()));
         batch.delete(document.ref);
       }
       await batch.commit();
     }
-  }
-
-  private async upload(path: string, contents: Buffer, contentType: string): Promise<string> {
-    const token = randomUUID();
-    const file = this.bucket.file(path);
-    await file.save(contents, {
-      resumable: false,
-      metadata: {
-        contentType,
-        metadata: { firebaseStorageDownloadTokens: token },
-      },
-    });
-    return `https://firebasestorage.googleapis.com/v0/b/${encodeURIComponent(
-      this.bucket.name,
-    )}/o/${encodeURIComponent(path)}?alt=media&token=${token}`;
   }
 }
 

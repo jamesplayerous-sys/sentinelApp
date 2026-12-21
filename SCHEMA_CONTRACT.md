@@ -24,9 +24,9 @@ export interface SatelliteCoverage {
     confidence: number;
   };
   assets: {
-    rgbUrl: string;
-    ndsiOverlayUrl: string;
-    thumbnailUrl: string;
+    rgbUrl: string | null;
+    ndsiOverlayUrl: string | null;
+    thumbnailUrl: string | null;
   };
   status: SatelliteStatus;
   notes: string[];
@@ -39,7 +39,7 @@ export interface SatelliteHistoryEntry {
   snowCoveragePct: number;
   cloudCoveragePct: number;
   confidence: number;
-  previewUrl: string;
+  previewUrl: string | null;
 }
 
 export interface SatelliteLatest {
@@ -49,18 +49,18 @@ export interface SatelliteLatest {
   snowCoveragePct: number;
   cloudCoveragePct: number;
   confidence: number;
-  previewUrl: string;
+  previewUrl: string | null;
   history: SatelliteHistoryEntry[]; // newest first, maximum 5
 }
 ```
 
-## Paths and sample document
+## Collections and sample document
 
 - `satellite_coverage/{captureId}`: full `SatelliteCoverage` record.
 - `satellite_latest/{stationId}`: `SatelliteLatest` record.
-- `satellite/{stationId}/{captureId}/rgb.png`
-- `satellite/{stationId}/{captureId}/ndsi.png`
-- `satellite/{stationId}/{captureId}/thumb.jpg`
+
+Image asset fields and preview URLs remain `null` until the separate `assets`
+branch is implemented.
 
 ```json
 {
@@ -80,9 +80,9 @@ export interface SatelliteLatest {
     "confidence": 88.6
   },
   "assets": {
-    "rgbUrl": "https://firebasestorage.googleapis.com/...",
-    "ndsiOverlayUrl": "https://firebasestorage.googleapis.com/...",
-    "thumbnailUrl": "https://firebasestorage.googleapis.com/..."
+    "rgbUrl": null,
+    "ndsiOverlayUrl": null,
+    "thumbnailUrl": null
   },
   "status": "ready",
   "notes": []
@@ -90,9 +90,8 @@ export interface SatelliteLatest {
 ```
 
 Failed processing attempts are recorded with status `error`, zero-valued
-metrics, blank asset URLs, and the error message in `notes`; they also update
+metrics, null asset URLs, and the error message in `notes`; they also update
 `satellite_latest`. They are considered registered for idempotency; remove the
 failed coverage document to retry that scene. Retention deletes old coverage
-documents and corresponding Storage objects after keeping the newest 30 per
-station. `satellite_latest` history is a compact copy of the newest five
-successful or failed capture records.
+documents after keeping the newest 30 per station. `satellite_latest` history
+is a compact copy of the newest five successful or failed capture records.

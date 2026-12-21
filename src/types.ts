@@ -11,9 +11,9 @@ export interface CoverageMetrics {
 }
 
 export interface CoverageAssets {
-  rgbUrl: string;
-  ndsiOverlayUrl: string;
-  thumbnailUrl: string;
+  rgbUrl: string | null;
+  ndsiOverlayUrl: string | null;
+  thumbnailUrl: string | null;
 }
 
 export interface SatelliteCoverage {
@@ -38,7 +38,7 @@ export interface SatelliteHistoryEntry {
   snowCoveragePct: number;
   cloudCoveragePct: number;
   confidence: number;
-  previewUrl: string;
+  previewUrl: string | null;
 }
 
 export interface SatelliteLatest {
@@ -48,6 +48,6 @@ export interface SatelliteLatest {
   snowCoveragePct: number;
   cloudCoveragePct: number;
   confidence: number;
-  previewUrl: string;
+  previewUrl: string | null;
   history: SatelliteHistoryEntry[];
 }

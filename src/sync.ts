@@ -27,7 +27,6 @@ async function main(): Promise<void> {
   );
   const firebase = new FirebaseStore(
     requiredEnv("FIREBASE_SERVICE_ACCOUNT_JSON"),
-    requiredEnv("FIREBASE_STORAGE_BUCKET"),
   );
   const failures: Error[] = [];
 
@@ -48,12 +47,8 @@ async function main(): Promise<void> {
       }
 
       try {
-        const [stats, processed] = await Promise.all([
-          cdse.getStatistics(scene, station, RESOLUTION_METERS),
-          cdse.processScene(scene, station, RESOLUTION_METERS),
-        ]);
+        const stats = await cdse.getStatistics(scene, station, RESOLUTION_METERS);
         const metrics = metricsWithConfidence(stats, station.ndsiThreshold);
-        const assets = await firebase.storeAssets(station.id, captureId, processed);
         const coverage: SatelliteCoverage = {
           stationId: station.id,
           provider: "cdse-sentinel-2",
@@ -64,7 +59,7 @@ async function main(): Promise<void> {
           bbox: station.bbox,
           resolutionMeters: RESOLUTION_METERS,
           metrics,
-          assets,
+          assets: { rgbUrl: null, ndsiOverlayUrl: null, thumbnailUrl: null },
           status: statusForMetrics(metrics.cloudCoveragePct, metrics.validPixelsPct),
           notes: [],
         };
