@@ -1,0 +1,13 @@
+{
+  "indexes": [
+    {
+      "collectionGroup": "satellite_coverage",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "stationId", "order": "ASCENDING" },
+        { "fieldPath": "capturedAt", "order": "DESCENDING" }
+      ]
+    }
+  ],
+  "fieldOverrides": []
+}
