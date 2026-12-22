@@ -14,12 +14,23 @@ interface CaptureReference {
   capturedAt: string;
 }
 
+interface RetainedAssetCandidate {
+  captureId: string;
+  capturedAt: string;
+  status: CaptureStatus;
+  rgbUrl: string | null;
+  thumbnailUrl: string | null;
+}
+
 interface LatestUpdateResult {
   status: CaptureResultStatus;
   stationId: string;
   captureId: string;
   coverage: SatelliteCoverage;
 }
+
+const LATEST_HISTORY_LIMIT = 5;
+export const CLOUDY_STATUS_THRESHOLD_PCT = 50;
 
 export class FirebaseStore {
   private readonly db;
@@ -52,6 +63,19 @@ export class FirebaseStore {
       .collection("satellite_coverage")
       .where("sceneId", "==", sceneId)
       .get();
+    const attempts = await this.db
+      .collection("satellite_attempts")
+      .where("sceneId", "==", sceneId)
+      .get();
+    const latestAttempt = attempts.docs
+      .filter((document) => document.get("stationId") === stationId)
+      .sort(
+        (a, b) =>
+          Date.parse(String(b.get("attemptedAt"))) -
+          Date.parse(String(a.get("attemptedAt"))),
+      )[0];
+    if (latestAttempt?.get("status") === "error") return false;
+
     return existing.docs.some((document) => {
       if (document.get("stationId") !== stationId || document.get("status") === "error") {
         return false;
@@ -59,6 +83,7 @@ export class FirebaseStore {
       const assets = document.get("assets") as
         | { rgbUrl?: unknown; thumbnailUrl?: unknown }
         | undefined;
+      // Older records without published images must be eligible for a retry/backfill.
       return (
         typeof assets?.rgbUrl === "string" &&
         typeof assets.thumbnailUrl === "string" &&
@@ -88,6 +113,64 @@ export class FirebaseStore {
     await this.db.collection("satellite_attempts").add(attempt);
   }
 
+  async retainedAssetCaptureIds(
+    stationId: string,
+    additions: readonly RetainedAssetCandidate[],
+  ): Promise<Set<string>> {
+    const snapshot = await this.db.collection("satellite_latest").doc(stationId).get();
+    const latest = snapshot.data() as SatelliteLatest | undefined;
+    const candidates = new Map<string, CaptureReference>();
+    const include = (
+      captureId: unknown,
+      capturedAt: unknown,
+      status: unknown,
+      previewUrl: unknown,
+      rgbUrl?: unknown,
+      thumbnailUrl?: unknown,
+    ): void => {
+      if (
+        typeof captureId !== "string" ||
+        typeof capturedAt !== "string" ||
+        !isSuccessfulCoverageStatus(status) ||
+        !isValidAssetUrl(previewUrl) ||
+        (rgbUrl !== undefined && !isValidAssetUrl(rgbUrl)) ||
+        (thumbnailUrl !== undefined && !isValidAssetUrl(thumbnailUrl))
+      ) {
+        return;
+      }
+      candidates.set(captureId, { captureId, capturedAt });
+    };
+
+    if (latest) {
+      include(
+        latest.captureId,
+        latest.capturedAt,
+        latest.status,
+        latest.previewUrl,
+      );
+      for (const entry of latest.history ?? []) {
+        include(entry.captureId, entry.capturedAt, entry.status, entry.previewUrl);
+      }
+    }
+    for (const addition of additions) {
+      include(
+        addition.captureId,
+        addition.capturedAt,
+        addition.status,
+        addition.thumbnailUrl,
+        addition.rgbUrl,
+        addition.thumbnailUrl,
+      );
+    }
+
+    return new Set(
+      [...candidates.values()]
+        .sort(compareCaptures)
+        .slice(0, LATEST_HISTORY_LIMIT)
+        .map((capture) => capture.captureId),
+    );
+  }
+
   async updateLatest(result: LatestUpdateResult): Promise<boolean> {
     const { stationId, captureId, coverage } = result;
     if (
@@ -113,7 +196,7 @@ export class FirebaseStore {
     };
     const history = [entry, ...(current?.history ?? [])]
       .filter((item, index, entries) => entries.findIndex((value) => value.captureId === item.captureId) === index)
-      .slice(0, 5);
+      .slice(0, LATEST_HISTORY_LIMIT);
 
     const latest: SatelliteLatest = {
       captureId,
@@ -152,34 +235,10 @@ export class FirebaseStore {
     }
   }
 
-  async retainedCaptureIds(
-    stationId: string,
-    additions: readonly CaptureReference[],
-    retentionCount: number,
-  ): Promise<Set<string>> {
-    const existing = await this.db
-      .collection("satellite_coverage")
-      .where("stationId", "==", stationId)
-      .get();
-    const captures = new Map<string, CaptureReference>();
-    for (const document of existing.docs) {
-      captures.set(document.id, {
-        captureId: document.id,
-        capturedAt: String(document.get("capturedAt")),
-      });
-    }
-    for (const addition of additions) captures.set(addition.captureId, addition);
-    return new Set(
-      [...captures.values()]
-        .sort(compareCaptures)
-        .slice(0, retentionCount)
-        .map((capture) => capture.captureId),
-    );
-  }
 }
 
-function isValidAssetUrl(value: string | null): boolean {
-  if (!value) return false;
+function isValidAssetUrl(value: unknown): value is string {
+  if (typeof value !== "string" || !value) return false;
   try {
     const url = new URL(value);
     return (
@@ -192,6 +251,10 @@ function isValidAssetUrl(value: string | null): boolean {
   }
 }
 
+function isSuccessfulCoverageStatus(value: unknown): value is Exclude<CaptureStatus, "error"> {
+  return value === "ready" || value === "cloudy" || value === "no_data";
+}
+
 function compareCaptures(a: CaptureReference, b: CaptureReference): number {
   return Date.parse(b.capturedAt) - Date.parse(a.capturedAt) || a.captureId.localeCompare(b.captureId);
 }
@@ -201,6 +264,6 @@ export function statusForMetrics(
   validPixelsPct: number,
 ): CaptureStatus {
   if (validPixelsPct < 1) return "no_data";
-  if (cloudCoveragePct >= 50) return "cloudy";
+  if (cloudCoveragePct >= CLOUDY_STATUS_THRESHOLD_PCT) return "cloudy";
   return "ready";
 }

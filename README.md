@@ -34,7 +34,13 @@ at or above the configured threshold. Statistical metrics report snow and cloud
 fractions over valid samples and estimate valid-pixel coverage against the bbox
 area. Confidence is `validPixelsPct * (1 - cloudCoveragePct / 100)`. Captures
 with less than 1% valid pixels are `no_data`; cloud coverage at least 50% is
-`cloudy`; otherwise the status is `ready`.
+`cloudy`; otherwise the status is `ready`. High-cloud captures include a note
+with the measured percentage.
+
+The Statistical API request uses the documented `aggregation.resx` and
+`aggregation.resy` fields and places its evalscript inside `aggregation`.
+Because station bounds are CRS84, the 20 m target resolution is converted to
+degrees for those fields; sending 20 directly would mean 20 degrees per pixel.
 
 The worker processes stations sequentially with a 1.5-second pause between
 them. CDSE Process/Statistical API calls retry HTTP `429`, `502`, `503`, and
@@ -48,9 +54,11 @@ The workflow uses `GITHUB_REPOSITORY` to construct image URLs. For local runs,
 set `ASSETS_REPOSITORY=owner/repo` in `.env`; it is also the fallback when the
 CI variable is unavailable. The publisher fetches or creates an orphaned
 `assets` branch, writes images to
-`satellite/{stationId}/{captureId}/{rgb.png,ndsi.png,thumb.jpg}`, applies the
-same per-station retention limit as Firestore, and pushes one commit for the
-run. If there are no new captures, it does not create a commit or push.
+`satellite/{stationId}/{captureId}/{rgb.png,ndsi.png,thumb.jpg}`, and retains
+only captures referenced by valid `satellite_latest` records/history (up to
+five per station). Firestore coverage records have a separate 30-capture
+retention. The publisher pushes one commit for the run; if there are no new
+captures, it does not create a commit or push.
 
 The repository must be public for unauthenticated consumers to load these
 `raw.githubusercontent.com` URLs. The GitHub Actions job has `contents: write`
@@ -100,6 +108,13 @@ field names, statuses, and a sample entry are maintained in
 `SatelliteAttempt.status` is the worker result (`ok` or `error`); the
 `satellite_latest.status` field remains the coverage classification
 (`ready`/`cloudy`/`no_data`) for compatibility.
+
+Station-level failures are recorded in `satellite_attempts`. If at least one
+valid capture is published and persisted, isolated station failures are logged
+as a partial run and do not fail the job. If stations fail and no valid capture
+is produced, the job exits non-zero. Failures publishing the branch or saving
+Firestore metadata always fail the job. A run with no eligible new scenes is
+not considered a failure.
 
 Deploy `firestore.indexes.json` with the Firebase CLI so the retention query can
 sort captures by station and acquisition time. The service-account identity

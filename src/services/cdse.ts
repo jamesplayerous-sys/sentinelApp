@@ -5,7 +5,7 @@ const IDENTITY_URL =
   "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token";
 const CATALOG_URL = "https://catalogue.dataspace.copernicus.eu/stac/search";
 const PROCESS_URL = "https://sh.dataspace.copernicus.eu/api/v1/process";
-const STATISTICS_URL = "https://sh.dataspace.copernicus.eu/api/v1/statistical";
+const STATISTICS_URL = "https://sh.dataspace.copernicus.eu/api/v1/statistics";
 const COLLECTION = "sentinel-2-l2a";
 const CRS84 = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
@@ -162,6 +162,7 @@ export class CdseClient {
     const resx = resolutionMeters / (111_320 * Math.cos((latitude * Math.PI) / 180));
     const resy = resolutionMeters / 110_574;
     const expectedPixelCount = bboxAreaMeters(station.bbox, latitude) / resolutionMeters ** 2;
+    const timeRange = this.sceneDayTimeRange(scene.capturedAt);
     const response = await this.request<{
       data?: Array<{
         outputs?: {
@@ -176,13 +177,14 @@ export class CdseClient {
       body: JSON.stringify({
         input: this.inputPayload(station.bbox, this.sceneTimeRange(scene.capturedAt)),
         aggregation: {
-          timeRange: this.sceneTimeRange(scene.capturedAt),
+          timeRange,
           aggregationInterval: { of: "P1D" },
+          evalscript: STATISTICS_EVALSCRIPT(station.ndsiThreshold),
+          // resx/resy use the input CRS units; CRS84 requires converting meters to degrees.
           resx,
           resy,
         },
         calculations: { default: {} },
-        evalscript: STATISTICS_EVALSCRIPT(station.ndsiThreshold),
       }),
     });
 
@@ -267,6 +269,19 @@ export class CdseClient {
     return {
       from: new Date(center - 60_000).toISOString(),
       to: new Date(center + 60_000).toISOString(),
+    };
+  }
+
+  private sceneDayTimeRange(capturedAt: string): { from: string; to: string } {
+    const date = new Date(capturedAt);
+    const from = Date.UTC(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      date.getUTCDate(),
+    );
+    return {
+      from: new Date(from).toISOString(),
+      to: new Date(from + 24 * 60 * 60 * 1000).toISOString(),
     };
   }
 
@@ -370,7 +385,10 @@ const STATISTICS_EVALSCRIPT = (threshold: number): string => `//VERSION=3
 function setup() {
   return {
     input: [{ bands: ["B03", "B11", "SCL", "dataMask"] }],
-    output: { bands: 3, sampleType: "FLOAT32" }
+    output: [
+      { id: "default", bands: 3, sampleType: "FLOAT32" },
+      { id: "dataMask", bands: 1 }
+    ]
   };
 }
 function evaluatePixel(s) {
@@ -379,5 +397,8 @@ function evaluatePixel(s) {
   const denominator = s.B03 + s.B11;
   const ndsi = denominator === 0 ? -1 : (s.B03 - s.B11) / denominator;
   const snow = valid && !cloud && ndsi >= ${threshold} ? 1 : 0;
-  return [snow, valid && cloud ? 1 : 0, valid];
+  return {
+    default: [snow, valid && cloud ? 1 : 0, valid],
+    dataMask: [valid]
+  };
 }`;

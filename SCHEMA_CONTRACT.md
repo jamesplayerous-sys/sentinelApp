@@ -119,6 +119,12 @@ non-empty valid URLs; otherwise show a pending/previous-capture state. The
 captures.
 
 Retention deletes old coverage documents after keeping the newest 30 per
-station. The image publisher applies the same per-station retention in the
-`assets` branch. It creates a commit and pushes only when new captures result
-in changed files.
+station. The image publisher retains only valid capture IDs present in
+`satellite_latest` and its history (up to five); it does not use
+`satellite_attempts` to decide which image folders to delete. It creates a
+commit and pushes only when new captures result in changed files.
+
+When some stations fail but at least one valid capture is published and
+persisted, the run is treated as a successful partial run. When station
+failures leave no valid captures, the worker exits non-zero. Branch publishing
+or Firestore persistence failures also fail the job.
