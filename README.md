@@ -36,6 +36,12 @@ area. Confidence is `validPixelsPct * (1 - cloudCoveragePct / 100)`. Captures
 with less than 1% valid pixels are `no_data`; cloud coverage at least 50% is
 `cloudy`; otherwise the status is `ready`.
 
+The worker processes stations sequentially with a 1.5-second pause between
+them. CDSE Process/Statistical API calls retry HTTP `429`, `502`, `503`, and
+`504` responses up to four times with exponential backoff and jitter; a
+`Retry-After` delay is honored up to 60 seconds. OAuth token requests and
+non-retryable responses are not retried by this helper.
+
 ## Asset publication
 
 The workflow uses `GITHUB_REPOSITORY` to construct image URLs. For local runs,
@@ -77,7 +83,7 @@ It runs type checking and lint before synchronization.
 
 ## Firestore contract
 
-The external app can consume the two collections below; TypeScript interfaces,
+The external app can consume the collections below; TypeScript interfaces,
 field names, statuses, and a sample entry are maintained in
 [SCHEMA_CONTRACT.md](./SCHEMA_CONTRACT.md).
 
@@ -87,10 +93,21 @@ field names, statuses, and a sample entry are maintained in
 - `satellite_latest/{stationId}` stores the latest processed record and up to
   five lightweight history entries. Image fields contain raw URLs to the
   corresponding files in the `assets` branch.
+- `satellite_attempts/{attemptId}` appends successful and failed worker
+  attempts with status, timestamp, scene ID, and notes. Failed attempts never
+  replace the last valid `satellite_latest` document.
+
+`SatelliteAttempt.status` is the worker result (`ok` or `error`); the
+`satellite_latest.status` field remains the coverage classification
+(`ready`/`cloudy`/`no_data`) for compatibility.
 
 Deploy `firestore.indexes.json` with the Firebase CLI so the retention query can
 sort captures by station and acquisition time. The service-account identity
 needs Firestore read/write permissions.
+
+The app should render a latest capture only when `captureId` is present and
+both `assets.rgbUrl` and `previewUrl` are valid URLs. If not, show a pending or
+previous-capture state instead of defaulting missing snow metrics to `0%`.
 
 ## Repository contents
 

@@ -5,7 +5,16 @@ values are numbers from `0` to `100`; timestamps are ISO-8601 UTC strings.
 
 ```ts
 export type SatelliteStatus = "ready" | "cloudy" | "no_data" | "error";
+export type SatelliteAttemptStatus = "ok" | "error";
 export type Bbox = [minLng: number, minLat: number, maxLng: number, maxLat: number];
+
+export interface SatelliteAttempt {
+  stationId: string;
+  status: SatelliteAttemptStatus;
+  attemptedAt: string;
+  sceneId: string | null;
+  notes: string[];
+}
 
 export interface SatelliteCoverage {
   stationId: string;
@@ -58,6 +67,7 @@ export interface SatelliteLatest {
 
 - `satellite_coverage/{captureId}`: full `SatelliteCoverage` record.
 - `satellite_latest/{stationId}`: `SatelliteLatest` record.
+- `satellite_attempts/{attemptId}`: `SatelliteAttempt` history entry.
 
 Successful capture records contain raw URLs to the `assets` branch. Failed
 captures have `null` image URLs. The repository must be public for clients to
@@ -90,12 +100,25 @@ load these URLs without GitHub authentication.
 }
 ```
 
-Failed processing attempts are recorded with status `error`, zero-valued
-metrics, null asset URLs, and the error message in `notes`; they also update
-`satellite_latest`. They are considered registered for idempotency; remove the
-failed coverage document to retry that scene. Retention deletes old coverage
-documents after keeping the newest 30 per station. `satellite_latest` history
-is a compact copy of the newest five successful or failed capture records.
-The image publisher applies the same per-station retention in the `assets`
-branch. It creates a commit and pushes only when new captures result in changed
-files.
+`satellite_attempts` uses `status: "ok"` for a fully processed and published
+capture and `status: "error"` for a failed attempt. Each record includes
+`attemptedAt`, `sceneId` (or `null` when scene discovery failed), and `notes`.
+Failed attempts do not create an error capture document and do not overwrite
+`satellite_latest`, so the last valid capture and its URLs remain available.
+Successful attempts are written to `satellite_coverage` and update
+`satellite_latest` only when the processing result is `"ok"` and valid RGB and
+thumbnail URLs are present. The persisted capture `status` remains one of
+`ready`, `cloudy`, or `no_data`; it describes coverage, not worker success.
+The app should use `satellite_attempts.status` for the worker result and should
+not expect `satellite_latest.status` to equal `"ok"`.
+
+The app should not interpret missing metrics as zero snow. Render a capture
+only when `captureId` exists and both `assets.rgbUrl` and `previewUrl` are
+non-empty valid URLs; otherwise show a pending/previous-capture state. The
+`satellite_latest` history remains a compact copy of the newest five valid
+captures.
+
+Retention deletes old coverage documents after keeping the newest 30 per
+station. The image publisher applies the same per-station retention in the
+`assets` branch. It creates a commit and pushes only when new captures result
+in changed files.

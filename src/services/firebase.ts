@@ -1,17 +1,24 @@
 import { cert, getApps, initializeApp } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
-import type { StationConfig } from "../config/stations.js";
 import type {
   CaptureStatus,
+  CaptureResultStatus,
+  SatelliteAttempt,
   SatelliteCoverage,
   SatelliteHistoryEntry,
   SatelliteLatest,
 } from "../types.js";
-import type { Scene } from "./cdse.js";
 
 interface CaptureReference {
   captureId: string;
   capturedAt: string;
+}
+
+interface LatestUpdateResult {
+  status: CaptureResultStatus;
+  stationId: string;
+  captureId: string;
+  coverage: SatelliteCoverage;
 }
 
 export class FirebaseStore {
@@ -45,49 +52,53 @@ export class FirebaseStore {
       .collection("satellite_coverage")
       .where("sceneId", "==", sceneId)
       .get();
-    return existing.docs.some((document) => document.get("stationId") === stationId);
+    return existing.docs.some((document) => {
+      if (document.get("stationId") !== stationId || document.get("status") === "error") {
+        return false;
+      }
+      const assets = document.get("assets") as
+        | { rgbUrl?: unknown; thumbnailUrl?: unknown }
+        | undefined;
+      return (
+        typeof assets?.rgbUrl === "string" &&
+        typeof assets.thumbnailUrl === "string" &&
+        isValidAssetUrl(assets.rgbUrl) &&
+        isValidAssetUrl(assets.thumbnailUrl)
+      );
+    });
   }
 
   async recordCapture(captureId: string, coverage: SatelliteCoverage): Promise<void> {
     await this.db.collection("satellite_coverage").doc(captureId).set(coverage);
   }
 
-  async recordFailure(
-    captureId: string,
-    station: StationConfig,
-    scene: Scene,
-    resolutionMeters: number,
-    error: unknown,
-  ): Promise<SatelliteCoverage> {
-    const record: SatelliteCoverage = {
-      stationId: station.id,
-      provider: "cdse-sentinel-2",
-      collection: "sentinel-2-l2a",
-      sceneId: scene.id,
-      capturedAt: scene.capturedAt,
-      processedAt: new Date().toISOString(),
-      bbox: station.bbox,
-      resolutionMeters,
-      metrics: {
-        snowCoveragePct: 0,
-        cloudCoveragePct: scene.cloudCoverPct,
-        validPixelsPct: 0,
-        ndsiThreshold: station.ndsiThreshold,
-        confidence: 0,
-      },
-      assets: { rgbUrl: null, ndsiOverlayUrl: null, thumbnailUrl: null },
-      status: "error",
-      notes: [error instanceof Error ? error.message : String(error)],
+  async recordAttempt(
+    stationId: string,
+    status: CaptureResultStatus,
+    sceneId: string | null,
+    notes: string[],
+  ): Promise<void> {
+    const attempt: SatelliteAttempt = {
+      stationId,
+      status,
+      attemptedAt: new Date().toISOString(),
+      sceneId,
+      notes,
     };
-    await this.recordCapture(captureId, record);
-    return record;
+    await this.db.collection("satellite_attempts").add(attempt);
   }
 
-  async updateLatest(
-    stationId: string,
-    captureId: string,
-    coverage: SatelliteCoverage,
-  ): Promise<void> {
+  async updateLatest(result: LatestUpdateResult): Promise<boolean> {
+    const { stationId, captureId, coverage } = result;
+    if (
+      result.status !== "ok" ||
+      coverage.status === "error" ||
+      !isValidAssetUrl(coverage.assets.rgbUrl) ||
+      !isValidAssetUrl(coverage.assets.thumbnailUrl)
+    ) {
+      return false;
+    }
+
     const ref = this.db.collection("satellite_latest").doc(stationId);
     const currentSnapshot = await ref.get();
     const current = currentSnapshot.data() as SatelliteLatest | undefined;
@@ -115,6 +126,7 @@ export class FirebaseStore {
       history,
     };
     await ref.set(latest);
+    return true;
   }
 
   async pruneStation(stationId: string, retentionCount: number): Promise<void> {
@@ -163,6 +175,20 @@ export class FirebaseStore {
         .slice(0, retentionCount)
         .map((capture) => capture.captureId),
     );
+  }
+}
+
+function isValidAssetUrl(value: string | null): boolean {
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    return (
+      url.protocol === "https:" &&
+      url.hostname === "raw.githubusercontent.com" &&
+      url.pathname.split("/").filter(Boolean).length >= 7
+    );
+  } catch {
+    return false;
   }
 }
 

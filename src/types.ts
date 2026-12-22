@@ -1,6 +1,15 @@
 import type { Bbox } from "./config/stations.js";
 
 export type CaptureStatus = "ready" | "cloudy" | "no_data" | "error";
+export type CaptureResultStatus = "ok" | "error";
+
+export interface SatelliteAttempt {
+  stationId: string;
+  status: CaptureResultStatus;
+  attemptedAt: string;
+  sceneId: string | null;
+  notes: string[];
+}
 
 export interface CoverageMetrics {
   snowCoveragePct: number;

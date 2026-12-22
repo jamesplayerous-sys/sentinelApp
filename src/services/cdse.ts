@@ -8,6 +8,44 @@ const PROCESS_URL = "https://sh.dataspace.copernicus.eu/api/v1/process";
 const STATISTICS_URL = "https://sh.dataspace.copernicus.eu/api/v1/statistical";
 const COLLECTION = "sentinel-2-l2a";
 const CRS84 = "http://www.opengis.net/def/crs/OGC/1.3/CRS84";
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+const RETRY_BASE_DELAY_MS = 500;
+const MAX_RETRY_DELAY_MS = 60_000;
+
+export async function fetchWithRetry(
+  url: string | URL | Request,
+  init?: RequestInit,
+  maxRetries = 4,
+): Promise<Response> {
+  for (let attempt = 0; ; attempt += 1) {
+    const response = await fetch(url, init);
+    if (!RETRYABLE_STATUSES.has(response.status) || attempt >= maxRetries) {
+      return response;
+    }
+
+    const retryAfterMs = parseRetryAfter(response.headers.get("retry-after"));
+    await response.body?.cancel();
+    const exponentialDelay = Math.min(
+      MAX_RETRY_DELAY_MS,
+      RETRY_BASE_DELAY_MS * 2 ** attempt,
+    );
+    const delayMs = retryAfterMs ?? Math.random() * exponentialDelay;
+    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+  }
+}
+
+function parseRetryAfter(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  const seconds = Number(trimmed);
+  if (trimmed !== "" && Number.isFinite(seconds)) {
+    return Math.max(0, Math.min(MAX_RETRY_DELAY_MS, seconds * 1000));
+  }
+
+  const retryAt = Date.parse(trimmed);
+  if (Number.isNaN(retryAt)) return undefined;
+  return Math.max(0, Math.min(MAX_RETRY_DELAY_MS, retryAt - Date.now()));
+}
 
 interface StacItem {
   id: string;
@@ -234,7 +272,7 @@ export class CdseClient {
 
   private async request<T = Response>(url: string, init: RequestInit): Promise<T> {
     const token = await this.getAccessToken();
-    const response = await fetch(url, {
+    const response = await fetchWithRetry(url, {
       ...init,
       headers: { ...init.headers, Authorization: `Bearer ${token}` },
     });

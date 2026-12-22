@@ -29,6 +29,10 @@ function captureIdFor(stationId: string, sceneId: string): string {
   return createHash("sha256").update(`${stationId}:${sceneId}`).digest("hex");
 }
 
+function pause(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
+}
+
 async function main(): Promise<void> {
   const cdse = new CdseClient(
     requiredEnv("CDSE_CLIENT_ID"),
@@ -40,7 +44,8 @@ async function main(): Promise<void> {
   const failures: Error[] = [];
   const pendingCaptures: PendingCapture[] = [];
 
-  for (const station of STATIONS) {
+  for (const [stationIndex, station] of STATIONS.entries()) {
+    let sceneId: string | null = null;
     try {
       console.info(`[${station.id}] Searching the latest Sentinel-2 L2A scene.`);
       const scene = await cdse.findLatestScene(station, SEARCH_WINDOW_DAYS);
@@ -49,6 +54,7 @@ async function main(): Promise<void> {
         continue;
       }
 
+      sceneId = scene.id;
       const captureId = captureIdFor(station.id, scene.id);
       if (await firebase.hasScene(station.id, scene.id)) {
         console.info(`[${station.id}] Scene ${scene.id} already recorded; skipping.`);
@@ -56,73 +62,102 @@ async function main(): Promise<void> {
       }
 
       const assets = rawAssetUrls(station.id, captureId);
-      try {
-        const [stats, images] = await Promise.all([
-          cdse.getStatistics(scene, station, RESOLUTION_METERS),
-          cdse.processScene(scene, station, RESOLUTION_METERS),
-        ]);
-        const metrics = metricsWithConfidence(stats, station.ndsiThreshold);
-        const coverage: SatelliteCoverage = {
-          stationId: station.id,
-          provider: "cdse-sentinel-2",
-          collection: "sentinel-2-l2a",
-          sceneId: scene.id,
-          capturedAt: scene.capturedAt,
-          processedAt: new Date().toISOString(),
-          bbox: station.bbox,
-          resolutionMeters: RESOLUTION_METERS,
-          metrics,
-          assets,
-          status: statusForMetrics(metrics.cloudCoveragePct, metrics.validPixelsPct),
-          notes: [],
-        };
-        pendingCaptures.push({
-          stationId: station.id,
-          captureId,
-          images,
-          coverage,
-        });
-      } catch (error) {
-        const failureRecord = await firebase.recordFailure(
-          captureId,
-          station,
-          scene,
-          RESOLUTION_METERS,
-          error,
-        );
-        await firebase.updateLatest(station.id, captureId, failureRecord);
-        throw error;
-      }
+      const [stats, images] = await Promise.all([
+        cdse.getStatistics(scene, station, RESOLUTION_METERS),
+        cdse.processScene(scene, station, RESOLUTION_METERS),
+      ]);
+      const metrics = metricsWithConfidence(stats, station.ndsiThreshold);
+      const coverage: SatelliteCoverage = {
+        stationId: station.id,
+        provider: "cdse-sentinel-2",
+        collection: "sentinel-2-l2a",
+        sceneId: scene.id,
+        capturedAt: scene.capturedAt,
+        processedAt: new Date().toISOString(),
+        bbox: station.bbox,
+        resolutionMeters: RESOLUTION_METERS,
+        metrics,
+        assets,
+        status: statusForMetrics(metrics.cloudCoveragePct, metrics.validPixelsPct),
+        notes: [],
+      };
+      pendingCaptures.push({
+        stationId: station.id,
+        captureId,
+        images,
+        coverage,
+      });
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
       failures.push(new Error(`[${station.id}] ${failure.message}`, { cause: failure }));
       console.error(`[${station.id}] Sync failed:`, failure);
+      try {
+        await firebase.recordAttempt(station.id, "error", sceneId, [failure.message]);
+      } catch (attemptError) {
+        const recordFailure =
+          attemptError instanceof Error ? attemptError : new Error(String(attemptError));
+        failures.push(
+          new Error(`[${station.id}] Could not record failed attempt: ${recordFailure.message}`, {
+            cause: recordFailure,
+          }),
+        );
+      }
+    } finally {
+      if (stationIndex < STATIONS.length - 1) {
+        await pause(1_500);
+      }
     }
   }
 
   if (pendingCaptures.length > 0) {
-    const retainedCaptureIds = new Map<string, ReadonlySet<string>>();
-    for (const station of STATIONS) {
-      const additions = pendingCaptures
-        .filter((capture) => capture.stationId === station.id)
-        .map((capture) => ({
-          captureId: capture.captureId,
-          capturedAt: capture.coverage.capturedAt,
-        }));
-      retainedCaptureIds.set(
-        station.id,
-        await firebase.retainedCaptureIds(station.id, additions, RETENTION_CAPTURES),
-      );
+    try {
+      const retainedCaptureIds = new Map<string, ReadonlySet<string>>();
+      for (const station of STATIONS) {
+        const additions = pendingCaptures
+          .filter((capture) => capture.stationId === station.id)
+          .map((capture) => ({
+            captureId: capture.captureId,
+            capturedAt: capture.coverage.capturedAt,
+          }));
+        retainedCaptureIds.set(
+          station.id,
+          await firebase.retainedCaptureIds(station.id, additions, RETENTION_CAPTURES),
+        );
+      }
+
+      await publishAssetsBranch(pendingCaptures, retainedCaptureIds);
+    } catch (error) {
+      const failure = error instanceof Error ? error : new Error(String(error));
+      for (const capture of pendingCaptures) {
+        await firebase.recordAttempt(
+          capture.stationId,
+          "error",
+          capture.coverage.sceneId,
+          [failure.message],
+        );
+      }
+      throw failure;
     }
 
-    await publishAssetsBranch(pendingCaptures, retainedCaptureIds);
     for (const capture of pendingCaptures) {
       try {
         await firebase.recordCapture(capture.captureId, capture.coverage);
-        await firebase.updateLatest(
+        const latestUpdated = await firebase.updateLatest({
+          status: "ok",
+          stationId: capture.stationId,
+          captureId: capture.captureId,
+          coverage: capture.coverage,
+        });
+        if (!latestUpdated) {
+          throw new Error(
+            "Latest capture was not updated because the result or required image URLs were invalid.",
+          );
+        }
+        await firebase.recordAttempt(
           capture.stationId,
-          capture.captureId,
-          capture.coverage,
+          "ok",
+          capture.coverage.sceneId,
+          [],
         );
         console.info(
           `[${capture.stationId}] Stored capture ${capture.captureId} (${capture.coverage.status}).`,
@@ -133,6 +168,12 @@ async function main(): Promise<void> {
           new Error(`[${capture.stationId}] Could not save Firestore metadata: ${failure.message}`, {
             cause: failure,
           }),
+        );
+        await firebase.recordAttempt(
+          capture.stationId,
+          "error",
+          capture.coverage.sceneId,
+          [failure.message],
         );
       }
     }
