@@ -25,6 +25,7 @@ export interface SatelliteCoverage {
   processedAt: string;
   bbox: Bbox;
   resolutionMeters: number;
+  imageValidated: true;
   metrics: {
     snowCoveragePct: number;
     cloudCoveragePct: number;
@@ -73,6 +74,10 @@ Successful capture records contain raw URLs to the `assets` branch. Failed
 captures have `null` image URLs. The repository must be public for clients to
 load these URLs without GitHub authentication.
 
+New records have `imageValidated: true` after the RGB image is checked for
+visible color. Older records may not have this field and are reprocessed when
+their scenes are available within the configured search window.
+
 ```json
 {
   "stationId": "san-isidro",
@@ -83,6 +88,7 @@ load these URLs without GitHub authentication.
   "processedAt": "2026-12-21T06:30:18Z",
   "bbox": [-5.39, 43.02, -5.32, 43.08],
   "resolutionMeters": 20,
+  "imageValidated": true,
   "metrics": {
     "snowCoveragePct": 63.2,
     "cloudCoveragePct": 8.1,
@@ -91,9 +97,9 @@ load these URLs without GitHub authentication.
     "confidence": 88.6
   },
   "assets": {
-    "rgbUrl": "https://raw.githubusercontent.com/<owner>/<repo>/assets/satellite/san-isidro/<captureId>/rgb.png",
-    "ndsiOverlayUrl": "https://raw.githubusercontent.com/<owner>/<repo>/assets/satellite/san-isidro/<captureId>/ndsi.png",
-    "thumbnailUrl": "https://raw.githubusercontent.com/<owner>/<repo>/assets/satellite/san-isidro/<captureId>/thumb.jpg"
+    "rgbUrl": "https://raw.githubusercontent.com/<owner>/<repo>/assets/satellite/san-isidro/<captureId>/rgb.png?v=2",
+    "ndsiOverlayUrl": "https://raw.githubusercontent.com/<owner>/<repo>/assets/satellite/san-isidro/<captureId>/ndsi.png?v=2",
+    "thumbnailUrl": "https://raw.githubusercontent.com/<owner>/<repo>/assets/satellite/san-isidro/<captureId>/thumb.jpg?v=2"
   },
   "status": "ready",
   "notes": []

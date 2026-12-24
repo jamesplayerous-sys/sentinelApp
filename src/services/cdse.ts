@@ -3,7 +3,7 @@ import type { CoverageMetrics } from "../types.js";
 
 const IDENTITY_URL =
   "https://identity.dataspace.copernicus.eu/auth/realms/CDSE/protocol/openid-connect/token";
-const CATALOG_URL = "https://catalogue.dataspace.copernicus.eu/stac/search";
+const CATALOG_URL = "https://sh.dataspace.copernicus.eu/catalog/v1/search";
 const PROCESS_URL = "https://sh.dataspace.copernicus.eu/api/v1/process";
 const STATISTICS_URL = "https://sh.dataspace.copernicus.eu/api/v1/statistics";
 const COLLECTION = "sentinel-2-l2a";
@@ -58,9 +58,10 @@ interface StacItem {
 
 interface StacSearchResponse {
   features?: StacItem[];
+  context?: { next?: number };
 }
 
-interface ProcessedScene {
+export interface ProcessedScene {
   rgb: Buffer;
   ndsi: Buffer;
   thumbnail: Buffer;
@@ -78,6 +79,8 @@ export interface SceneStats {
   validPixelsPct: number;
 }
 
+export class NoUsableImageError extends Error {}
+
 export class CdseClient {
   private accessToken: string | undefined;
   private tokenExpiresAt = 0;
@@ -87,40 +90,57 @@ export class CdseClient {
     private readonly clientSecret: string,
   ) {}
 
-  async findLatestScene(
+  async findScenes(
     station: StationConfig,
     searchWindowDays: number,
-  ): Promise<Scene | null> {
+  ): Promise<Scene[]> {
     const now = new Date();
     const from = new Date(now.getTime() - searchWindowDays * 24 * 60 * 60 * 1000);
-    const response = await this.request<StacSearchResponse>(CATALOG_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        collections: [COLLECTION],
-        bbox: station.bbox,
-        datetime: `${from.toISOString()}/${now.toISOString()}`,
-        limit: 100,
-        sortby: [{ field: "properties.datetime", direction: "desc" }],
-      }),
-    });
+    const items: StacItem[] = [];
+    const seenPages = new Set<number>();
+    let next: number | undefined;
+    do {
+      const response = await this.request<StacSearchResponse>(CATALOG_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          collections: [COLLECTION],
+          bbox: station.bbox,
+          datetime: `${from.toISOString()}/${now.toISOString()}`,
+          limit: 100,
+          ...(next === undefined ? {} : { next }),
+        }),
+      });
+      if (!Array.isArray(response.features)) {
+        throw new Error("Sentinel Hub Catalog API returned no features array.");
+      }
+      items.push(...response.features);
+      next = response.context?.next;
+      if (next !== undefined) {
+        if (!Number.isSafeInteger(next) || next < 0 || seenPages.has(next)) {
+          throw new Error("Sentinel Hub Catalog API returned an invalid pagination token.");
+        }
+        seenPages.add(next);
+      }
+    } while (next !== undefined);
 
-    const eligible = (response.features ?? [])
+    return items
       .map((item) => ({
         id: item.id,
-        capturedAt: item.properties.datetime,
-        cloudCoverPct: item.properties["eo:cloud_cover"] ?? item.properties.cloudCover,
+        capturedAt: item.properties?.datetime,
+        cloudCoverPct: item.properties?.["eo:cloud_cover"] ?? item.properties?.cloudCover,
       }))
       .filter(
         (scene): scene is Scene =>
+          typeof scene.id === "string" &&
+          scene.id.length > 0 &&
           typeof scene.capturedAt === "string" &&
+          Number.isFinite(Date.parse(scene.capturedAt)) &&
           typeof scene.cloudCoverPct === "number" &&
           Number.isFinite(scene.cloudCoverPct) &&
           scene.cloudCoverPct <= station.maxCloudSearchPct,
       )
       .sort((a, b) => Date.parse(b.capturedAt) - Date.parse(a.capturedAt));
-
-    return eligible[0] ?? null;
   }
 
   async processScene(
@@ -129,22 +149,31 @@ export class CdseClient {
     resolutionMeters: number,
   ): Promise<ProcessedScene> {
     const timeRange = this.sceneTimeRange(scene.capturedAt);
-    const [rgb, ndsi] = await Promise.all([
-      this.processImage(
-        station.bbox,
-        resolutionMeters,
-        timeRange,
-        RGB_EVALSCRIPT,
-      ),
-      this.processImage(
-        station.bbox,
-        resolutionMeters,
-        timeRange,
-        NDSI_EVALSCRIPT(station.ndsiThreshold),
-      ),
-    ]);
-
+    const rgb = await this.processImage(
+      station.bbox,
+      resolutionMeters,
+      timeRange,
+      RGB_EVALSCRIPT,
+    );
     const sharpModule = await import("sharp");
+    const pixels = await sharpModule.default(rgb).toColourspace("srgb").ensureAlpha().raw().toBuffer();
+    let hasVisibleColor = false;
+    for (let i = 0; i < pixels.length; i += 4) {
+      if (pixels[i + 3] > 0 && (pixels[i] > 0 || pixels[i + 1] > 0 || pixels[i + 2] > 0)) {
+        hasVisibleColor = true;
+        break;
+      }
+    }
+    if (!hasVisibleColor) {
+      throw new NoUsableImageError(`Scene ${scene.id} produced an RGB image without visible color.`);
+    }
+
+    const ndsi = await this.processImage(
+      station.bbox,
+      resolutionMeters,
+      timeRange,
+      NDSI_EVALSCRIPT(station.ndsiThreshold),
+    );
     const thumbnail = await sharpModule.default(rgb)
       .resize({ width: 640, height: 640, fit: "inside", withoutEnlargement: true })
       .jpeg({ quality: 82 })
@@ -167,7 +196,7 @@ export class CdseClient {
       data?: Array<{
         outputs?: {
           default?: {
-            bands?: Record<string, { stats?: { mean?: number; sampleCount?: number } }>;
+            bands?: Record<string, { stats?: { mean?: number; sampleCount?: number; noDataCount?: number } }>;
           };
         };
       }>;
@@ -193,21 +222,30 @@ export class CdseClient {
       throw new Error(`CDSE Statistical API returned no usable statistics for ${scene.id}.`);
     }
 
+    const sampleCount = bands.B2.stats?.sampleCount;
+    const noDataCount = bands.B2.stats?.noDataCount;
+    if (
+      typeof sampleCount !== "number" ||
+      typeof noDataCount !== "number" ||
+      ![sampleCount, noDataCount].every(Number.isFinite) ||
+      noDataCount < 0 ||
+      noDataCount > sampleCount
+    ) {
+      throw new Error(`CDSE Statistical API returned invalid statistics for ${scene.id}.`);
+    }
+    if (sampleCount === noDataCount) {
+      throw new NoUsableImageError(`Scene ${scene.id} has no valid statistical samples.`);
+    }
     const snow = bands.B0.stats?.mean;
     const cloud = bands.B1.stats?.mean;
-    const sampleCount = bands.B2.stats?.sampleCount;
-    if (
-      typeof snow !== "number" ||
-      typeof cloud !== "number" ||
-      typeof sampleCount !== "number"
-    ) {
-      return { snowCoveragePct: 0, cloudCoveragePct: 0, validPixelsPct: 0 };
+    if (typeof snow !== "number" || typeof cloud !== "number" || ![snow, cloud].every(Number.isFinite)) {
+      throw new Error(`CDSE Statistical API returned invalid statistics for ${scene.id}.`);
     }
 
     return {
       snowCoveragePct: toPercent(snow),
       cloudCoveragePct: toPercent(cloud),
-      validPixelsPct: toPercent(sampleCount / expectedPixelCount),
+      validPixelsPct: toPercent((sampleCount - noDataCount) / expectedPixelCount),
     };
   }
 

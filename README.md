@@ -26,13 +26,18 @@ latest 14 days, uses 20 m aggregation resolution, and retains the most recent
 30 capture documents per station. Override these positive numeric defaults
 with `SEARCH_WINDOW_DAYS`, `RESOLUTION_METERS`, and `RETENTION_CAPTURES`.
 
-The service selects the newest eligible STAC item and narrows the Statistical
-API time range around its acquisition timestamp. RGB is natural color with
+The service searches the Sentinel Hub Catalog, so acquisition timestamps match
+the Process and Statistical APIs. It tries eligible scenes newest first within
+a two-minute interval around the catalog timestamp. RGB images without any
+visible color are rejected before publication and the next scene is tried.
+An already validated capture stops the search. NDSI can legitimately be fully
+transparent when no pixels meet the snow threshold. RGB is natural color with
 transparent no-data pixels. The NDSI overlay computes `(B03 - B11) / (B03 +
 B11)`, masks no-data and SCL cloud/shadow classes (3, 8, 9, 10), and shows pixels
 at or above the configured threshold. Statistical metrics report snow and cloud
 fractions over valid samples and estimate valid-pixel coverage against the bbox
-area. Confidence is `validPixelsPct * (1 - cloudCoveragePct / 100)`. Captures
+area, excluding the Statistical API's no-data samples. Confidence is
+`validPixelsPct * (1 - cloudCoveragePct / 100)`. Captures
 with less than 1% valid pixels are `no_data`; cloud coverage at least 50% is
 `cloudy`; otherwise the status is `ready`. High-cloud captures include a note
 with the measured percentage.
@@ -60,6 +65,14 @@ five per station). Firestore coverage records have a separate 30-capture
 retention. The publisher pushes one commit for the run; if there are no new
 captures, it does not create a commit or push.
 
+Old capture records without `imageValidated: true` are eligible for
+reprocessing. The worker also retries unverified captures referenced by the
+latest record and its history when those scenes are eligible and still within
+the catalog search window; missing or failed repairs are logged. Increase
+`SEARCH_WINDOW_DAYS` for older scenes when needed. A repaired capture keeps
+its ID, and its image URLs use `?v=2` to avoid cached earlier images. Older
+repairs do not replace a newer validated latest capture.
+
 The repository must be public for unauthenticated consumers to load these
 `raw.githubusercontent.com` URLs. The GitHub Actions job has `contents: write`
 permission; local publication requires an authenticated `origin` remote with
@@ -81,13 +94,14 @@ Copy `.env.example` to `.env`, set the same values, then run:
 npm ci
 npm run typecheck
 npm run lint
+node --import tsx --test
 npm run sync
 ```
 
 The `sync` script loads `.env` locally. Never commit `.env` or service-account
-credentials. The workflow at `.github/workflows/satellite-sync.yml` runs daily
-at 06:30 UTC and can also be started manually with `workflow_dispatch`.
-It runs type checking and lint before synchronization.
+credentials. The workflow at `.github/workflows/satellite-sync.yml` runs at 06:30, 12:30,
+and 19:30 UTC and can also be started manually with `workflow_dispatch`.
+It runs type checking, lint, and imagery tests before synchronization.
 
 ## Firestore contract
 
@@ -97,7 +111,7 @@ field names, statuses, and a sample entry are maintained in
 
 - `satellite_coverage/{captureId}` stores one processed scene per station.
   `captureId` is a deterministic SHA-256 ID derived from station ID and STAC
-  scene ID. Existing scenes are skipped per station.
+  scene ID. Previously validated scenes are skipped per station.
 - `satellite_latest/{stationId}` stores the latest processed record and up to
   five lightweight history entries. Image fields contain raw URLs to the
   corresponding files in the `assets` branch.

@@ -34,6 +34,7 @@ export interface SatelliteCoverage {
   processedAt: string;
   bbox: Bbox;
   resolutionMeters: number;
+  imageValidated: true;
   metrics: CoverageMetrics;
   assets: CoverageAssets;
   status: CaptureStatus;

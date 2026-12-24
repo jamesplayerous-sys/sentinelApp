@@ -5,6 +5,7 @@ import {
   RETENTION_CAPTURES,
   SEARCH_WINDOW_DAYS,
   STATIONS,
+  type StationConfig,
 } from "./config/stations.js";
 import {
   publishAssetsBranch,
@@ -17,6 +18,7 @@ import {
   FirebaseStore,
   statusForMetrics,
 } from "./services/firebase.js";
+import { processCandidate, selectScene, type SelectedScene } from "./services/sceneSelection.js";
 import type { SatelliteCoverage } from "./types.js";
 
 interface PendingCapture extends AssetCapture {
@@ -37,6 +39,32 @@ function pause(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
+function pendingCapture(station: StationConfig, selected: SelectedScene): PendingCapture {
+  const { scene, images, stats } = selected;
+  const captureId = captureIdFor(station.id, scene.id);
+  const assets = rawAssetUrls(station.id, captureId);
+  const metrics = metricsWithConfidence(stats, station.ndsiThreshold);
+  const coverage: SatelliteCoverage = {
+    stationId: station.id,
+    provider: "cdse-sentinel-2",
+    collection: "sentinel-2-l2a",
+    sceneId: scene.id,
+    capturedAt: scene.capturedAt,
+    processedAt: new Date().toISOString(),
+    bbox: station.bbox,
+    resolutionMeters: RESOLUTION_METERS,
+    imageValidated: true,
+    metrics,
+    assets,
+    status: statusForMetrics(metrics.cloudCoveragePct, metrics.validPixelsPct),
+    notes:
+      metrics.cloudCoveragePct >= CLOUDY_STATUS_THRESHOLD_PCT
+        ? [`High cloud coverage: ${metrics.cloudCoveragePct.toFixed(1)}%.`]
+        : [],
+  };
+  return { stationId: station.id, captureId, images, coverage };
+}
+
 async function main(): Promise<void> {
   const cdse = new CdseClient(
     requiredEnv("CDSE_CLIENT_ID"),
@@ -53,47 +81,56 @@ async function main(): Promise<void> {
     let sceneId: string | null = null;
     try {
       console.info(`[${station.id}] Searching the latest Sentinel-2 L2A scene.`);
-      const scene = await cdse.findLatestScene(station, SEARCH_WINDOW_DAYS);
-      if (!scene) {
+      const scenes = await cdse.findScenes(station, SEARCH_WINDOW_DAYS);
+      if (scenes.length === 0) {
         console.info(`[${station.id}] No eligible scenes in the last ${SEARCH_WINDOW_DAYS} days.`);
         continue;
       }
 
-      sceneId = scene.id;
-      const captureId = captureIdFor(station.id, scene.id);
-      if (await firebase.hasScene(station.id, scene.id)) {
-        console.info(`[${station.id}] Scene ${scene.id} already recorded; skipping.`);
-        continue;
+      const retained = await firebase.unverifiedRetainedSceneIds(station.id);
+      const selected = await selectScene(cdse, firebase, station, scenes, RESOLUTION_METERS, pause);
+      if (selected?.kind === "processed") {
+        sceneId = selected.result.scene.id;
+        pendingCaptures.push(pendingCapture(station, selected.result));
+        retained.delete(selected.result.scene.id);
+      } else if (selected?.kind === "existing") {
+        try {
+          await firebase.restoreValidatedLatest(
+            station.id,
+            selected.scene.id,
+            captureIdFor(station.id, selected.scene.id),
+          );
+        } catch (error) {
+          const failure = error instanceof Error ? error : new Error(String(error));
+          fatalFailures.push(new Error(`[${station.id}] Could not restore validated latest capture: ${failure.message}`, { cause: failure }));
+        }
       }
 
-      const assets = rawAssetUrls(station.id, captureId);
-      const stats = await cdse.getStatistics(scene, station, RESOLUTION_METERS);
-      await pause(1_000);
-      const images = await cdse.processScene(scene, station, RESOLUTION_METERS);
-      const metrics = metricsWithConfidence(stats, station.ndsiThreshold);
-      const coverage: SatelliteCoverage = {
-        stationId: station.id,
-        provider: "cdse-sentinel-2",
-        collection: "sentinel-2-l2a",
-        sceneId: scene.id,
-        capturedAt: scene.capturedAt,
-        processedAt: new Date().toISOString(),
-        bbox: station.bbox,
-        resolutionMeters: RESOLUTION_METERS,
-        metrics,
-        assets,
-        status: statusForMetrics(metrics.cloudCoveragePct, metrics.validPixelsPct),
-        notes:
-          metrics.cloudCoveragePct >= CLOUDY_STATUS_THRESHOLD_PCT
-            ? [`High cloud coverage: ${metrics.cloudCoveragePct.toFixed(1)}%.`]
-            : [],
-      };
-      pendingCaptures.push({
-        stationId: station.id,
-        captureId,
-        images,
-        coverage,
-      });
+      for (const retainedId of retained) {
+        const scene = scenes.find((candidate) => candidate.id === retainedId);
+        if (!scene) {
+          console.warn(`[${station.id}] Retained scene ${retainedId} is not available in the catalog search window.`);
+          continue;
+        }
+        try {
+          const repaired = await processCandidate(cdse, station, scene, RESOLUTION_METERS, pause);
+          pendingCaptures.push(pendingCapture(station, repaired));
+        } catch (error) {
+          const failure = error instanceof Error ? error : new Error(String(error));
+          stationFailures.push(new Error(`[${station.id}] Could not repair scene ${retainedId}: ${failure.message}`, { cause: failure }));
+          console.error(`[${station.id}] Could not repair retained scene ${retainedId}:`, failure);
+          try {
+            await firebase.recordAttempt(station.id, "error", retainedId, [failure.message]);
+          } catch (attemptError) {
+            const recordFailure =
+              attemptError instanceof Error ? attemptError : new Error(String(attemptError));
+            fatalFailures.push(new Error(
+              `[${station.id}] Could not record failed repair attempt: ${recordFailure.message}`,
+              { cause: recordFailure },
+            ));
+          }
+        }
+      }
     } catch (error) {
       const failure = error instanceof Error ? error : new Error(String(error));
       stationFailures.push(

@@ -33,9 +33,9 @@ export function rawAssetUrls(stationId: string, captureId: string): CoverageAsse
 
   const baseUrl = `https://raw.githubusercontent.com/${parts[0]}/${parts[1]}/assets/satellite/${stationId}/${captureId}`;
   return {
-    rgbUrl: `${baseUrl}/rgb.png`,
-    ndsiOverlayUrl: `${baseUrl}/ndsi.png`,
-    thumbnailUrl: `${baseUrl}/thumb.jpg`,
+    rgbUrl: `${baseUrl}/rgb.png?v=2`,
+    ndsiOverlayUrl: `${baseUrl}/ndsi.png?v=2`,
+    thumbnailUrl: `${baseUrl}/thumb.jpg?v=2`,
   };
 }
 

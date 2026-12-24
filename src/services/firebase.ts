@@ -85,6 +85,7 @@ export class FirebaseStore {
         | undefined;
       // Older records without published images must be eligible for a retry/backfill.
       return (
+        document.get("imageValidated") === true &&
         typeof assets?.rgbUrl === "string" &&
         typeof assets.thumbnailUrl === "string" &&
         isValidAssetUrl(assets.rgbUrl) &&
@@ -93,8 +94,58 @@ export class FirebaseStore {
     });
   }
 
+  async unverifiedRetainedSceneIds(stationId: string): Promise<Set<string>> {
+    const snapshot = await this.db.collection("satellite_latest").doc(stationId).get();
+    const latest = snapshot.data() as SatelliteLatest | undefined;
+    if (!latest) return new Set();
+    const captureIds = new Set([
+      latest.captureId,
+      ...(latest.history ?? []).map((entry) => entry.captureId),
+    ]);
+    const sceneIds = new Set<string>();
+    for (const captureId of captureIds) {
+      if (!captureId) continue;
+      const capture = await this.db.collection("satellite_coverage").doc(captureId).get();
+      const coverage = capture.data() as SatelliteCoverage | undefined;
+      if (coverage?.imageValidated === true) continue;
+      if (!coverage || coverage.stationId !== stationId || typeof coverage.sceneId !== "string") {
+        console.warn(`[${stationId}] Cannot repair retained capture ${captureId}: missing or inconsistent metadata.`);
+        continue;
+      }
+      sceneIds.add(coverage.sceneId);
+    }
+    return sceneIds;
+  }
+
   async recordCapture(captureId: string, coverage: SatelliteCoverage): Promise<void> {
     await this.db.collection("satellite_coverage").doc(captureId).set(coverage);
+  }
+
+  async restoreValidatedLatest(stationId: string, sceneId: string, captureId: string): Promise<void> {
+    const snapshot = await this.db.collection("satellite_coverage").doc(captureId).get();
+    const coverage = snapshot.data() as SatelliteCoverage | undefined;
+    if (
+      !coverage ||
+      coverage.stationId !== stationId ||
+      coverage.sceneId !== sceneId ||
+      coverage.imageValidated !== true
+    ) {
+      throw new Error(`Validated capture ${captureId} is missing or inconsistent.`);
+    }
+    const snapshotLatest = await this.db.collection("satellite_latest").doc(stationId).get();
+    const latest = snapshotLatest.data() as SatelliteLatest | undefined;
+    if (
+      latest?.captureId === captureId &&
+      latest.capturedAt === coverage.capturedAt &&
+      latest.status === coverage.status &&
+      latest.snowCoveragePct === coverage.metrics.snowCoveragePct &&
+      latest.cloudCoveragePct === coverage.metrics.cloudCoveragePct &&
+      latest.confidence === coverage.metrics.confidence &&
+      latest.previewUrl === coverage.assets.thumbnailUrl
+    ) return;
+    if (!await this.updateLatest({ status: "ok", stationId, captureId, coverage })) {
+      throw new Error(`Validated capture ${captureId} cannot be restored as latest.`);
+    }
   }
 
   async recordAttempt(
@@ -196,7 +247,18 @@ export class FirebaseStore {
     };
     const history = [entry, ...(current?.history ?? [])]
       .filter((item, index, entries) => entries.findIndex((value) => value.captureId === item.captureId) === index)
+      .sort(compareCaptures)
       .slice(0, LATEST_HISTORY_LIMIT);
+
+    let keepCurrent = false;
+    if (current && current.captureId !== captureId && Date.parse(current.capturedAt) >= Date.parse(coverage.capturedAt)) {
+      const currentCoverage = await this.db.collection("satellite_coverage").doc(current.captureId).get();
+      keepCurrent = currentCoverage.get("imageValidated") === true;
+    }
+    if (keepCurrent && current) {
+      await ref.set({ ...current, history });
+      return true;
+    }
 
     const latest: SatelliteLatest = {
       captureId,
